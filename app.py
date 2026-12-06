@@ -1,4 +1,4 @@
-import os, sqlite3, secrets, hashlib, hmac, time, re, json
+import os, sqlite3, secrets, hashlib, hmac, time, re, json, ipaddress
 from contextlib import contextmanager
 from urllib.parse import parse_qs
 from fastapi import FastAPI, Request, HTTPException
@@ -36,9 +36,20 @@ def init():
         if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
             if not ADMIN_EMAIL or len(ADMIN_PASSWORD)<14: raise RuntimeError('Set ADMIN_EMAIL and ADMIN_PASSWORD (14+ characters) before first startup.')
             c.execute("INSERT INTO users(email,name,agency,reason,pw,status,role,created) VALUES(?,?,?,?,?,'approved','admin',?)",(ADMIN_EMAIL,'Platform Administrator','RadioLink','Initial administrator',pw_hash(ADMIN_PASSWORD),now()))
-        if not c.execute('SELECT 1 FROM networks').fetchone():
-            c.execute("INSERT INTO networks VALUES(1,'MARC 3 — Training','Florida MARC 3')")
-            for i,(n,r,g) in enumerate([('MARC Command','APX 8000','RSP-Z2'),('VTAC 11','APX 8000','RSP-Z2'),('UTAC 41','APX 6000','ACU-M'),('Logistics','APX N70','RSP-Z2'),('Fire Dispatch','APX 6000','ACU-M')],1): c.execute('INSERT INTO channels VALUES(?,?,?,?,?)',(i,1,n,r,g))
+        c.executescript("""CREATE TABLE IF NOT EXISTS gateways(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, model TEXT NOT NULL, site TEXT NOT NULL, ip TEXT NOT NULL, UNIQUE(site,ip));
+        CREATE TABLE IF NOT EXISTS resources(id INTEGER PRIMARY KEY, gateway INTEGER NOT NULL REFERENCES gateways(id), endpoint INTEGER NOT NULL, UNIQUE(gateway,endpoint));
+        CREATE TABLE IF NOT EXISTS network_resources(network INTEGER REFERENCES networks(id), resource INTEGER REFERENCES resources(id), PRIMARY KEY(network,resource));
+        CREATE TABLE IF NOT EXISTS network_access(uid INTEGER REFERENCES users(id), network INTEGER REFERENCES networks(id), access TEXT CHECK(access IN ('rx','tx')), PRIMARY KEY(uid,network));
+        CREATE TABLE IF NOT EXISTS schema_updates(version INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS network_preferences(uid INTEGER REFERENCES users(id), network INTEGER REFERENCES networks(id), mode TEXT CHECK(mode IN ('none','rx','tx')), PRIMARY KEY(uid,network));
+        """)
+        if 'priority_network' not in [r['name'] for r in c.execute('PRAGMA table_info(users)')]:
+            c.execute('ALTER TABLE users ADD COLUMN priority_network INTEGER')
+        # Never promote a legacy channel grant into access to a whole network.
+        # Preserve old grants for reference; admin explicitly reauthorizes networks.
+        if not c.execute('SELECT 1 FROM schema_updates WHERE version=2').fetchone():
+            c.execute('INSERT INTO schema_updates VALUES(2)')
+            audit(c,'system','V0.2 migration: legacy channel grants preserved; network access requires administrator review')
 @app.on_event('startup')
 def startup(): init()
 def audit(c,actor,action): c.execute('INSERT INTO audit(ts,actor,action) VALUES(?,?,?)',(now(),actor,action))
@@ -122,8 +133,15 @@ async def logout(r:Request):
 def admin_page(r:Request):
     admin(r)
     with db() as c:
-        users=[dict(u) for u in c.execute("SELECT id,email,name,agency,reason,status,role,network,device_hash,code_exp,can_priority,can_monitor,can_volume,priority_channel FROM users WHERE role!='admin' ORDER BY status='pending' DESC,id DESC")];nets=[dict(n) for n in c.execute('SELECT * FROM networks')];channels=[dict(ch) for ch in c.execute('SELECT * FROM channels')];assignments={(a['uid'],a['channel']):a['access'] for a in c.execute('SELECT * FROM assignments')};logs=[dict(l) for l in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 30')]
-    return view(r,'admin.html',users=users,nets=nets,channels=channels,assignments=assignments,logs=logs)
+        users=[dict(u) for u in c.execute("SELECT id,email,name,agency,reason,status,role,network,device_hash,code_exp,can_priority,can_monitor,can_volume,priority_network FROM users WHERE role!='admin' ORDER BY status='pending' DESC,id DESC")]
+        nets=[dict(n) for n in c.execute('SELECT * FROM networks ORDER BY name')]
+        gateways=[dict(g) for g in c.execute('SELECT * FROM gateways ORDER BY name')]
+        resources=[dict(x) for x in c.execute('SELECT r.*,g.name AS gateway_name,g.model FROM resources r JOIN gateways g ON g.id=r.gateway ORDER BY g.name,r.endpoint')]
+        links={(x['network'],x['resource']) for x in c.execute('SELECT * FROM network_resources')}
+        assignments={(x['uid'],x['network']):x['access'] for x in c.execute('SELECT * FROM network_access')}
+        legacy=[dict(x) for x in c.execute('SELECT u.email,n.name AS network,ch.name AS channel,a.access FROM assignments a JOIN users u ON u.id=a.uid JOIN channels ch ON ch.id=a.channel JOIN networks n ON n.id=ch.network ORDER BY u.email,n.name')]
+        logs=[dict(l) for l in c.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 30')]
+    return view(r,'admin.html',users=users,nets=nets,gateways=gateways,resources=resources,links=links,assignments=assignments,legacy=legacy,logs=logs)
 @app.post('/admin/user/{uid}')
 async def manage(r:Request,uid:int):
     a=admin(r);f=await form(r);action=f.get('action');code=None
@@ -136,19 +154,21 @@ async def manage(r:Request,uid:int):
         elif action=='disable':
             c.execute("UPDATE users SET status='disabled',device_hash=NULL,code_hash=NULL,code_exp=NULL WHERE id=?",(uid,));c.execute('DELETE FROM sessions WHERE uid=?',(uid,));audit(c,a['email'],'Disabled '+u['email'])
         elif action=='assign':
-            try:net=int(f.get('network','0'))
-            except ValueError:raise HTTPException(400)
-            if not c.execute('SELECT 1 FROM networks WHERE id=?',(net,)).fetchone():raise HTTPException(400,'Select a network')
-            role=f.get('role','monitor');role=role if role in ('monitor','operator','team lead','coml') else 'monitor';c.execute('DELETE FROM assignments WHERE uid=?',(uid,));allowed=[]
-            for ch in c.execute('SELECT id FROM channels WHERE network=?',(net,)).fetchall():
-                access=f.get('ch_'+str(ch['id']),'none')
-                if access in ('rx','tx'):
+            role=f.get('role','operator')
+            if role not in ('monitor','operator','team lead','coml'):raise HTTPException(400,'Invalid role')
+            c.execute('DELETE FROM network_access WHERE uid=?',(uid,));allowed=[]
+            for n in c.execute('SELECT id FROM networks').fetchall():
+                access=f.get('net_'+str(n['id']),'none')
+                if access not in ('none','rx','tx'):raise HTTPException(400,'Invalid permission')
+                if access!='none':
                     if role=='monitor':access='rx'
-                    c.execute('INSERT INTO assignments VALUES(?,?,?)',(uid,ch['id'],access));allowed.append(ch['id'])
+                    c.execute('INSERT INTO network_access VALUES(?,?,?)',(uid,n['id'],access));allowed.append(n['id'])
+            # User preferences never survive a grant change in a way that expands access.
+            c.execute('DELETE FROM network_preferences WHERE uid=?',(uid,))
             try:priority=int(f.get('priority','0'))
             except ValueError:priority=0
             if priority not in allowed:priority=allowed[0] if allowed else None
-            c.execute('UPDATE users SET network=?,role=?,can_priority=?,can_monitor=?,can_volume=?,priority_channel=? WHERE id=?',(net,role,int('can_priority' in f),int('can_monitor' in f),int('can_volume' in f),priority,uid));audit(c,a['email'],'Assignments updated for '+u['email'])
+            c.execute('UPDATE users SET role=?,can_priority=?,can_monitor=?,can_volume=?,priority_network=? WHERE id=?',(role,int('can_priority' in f),int('can_monitor' in f),int('can_volume' in f),priority,uid));audit(c,a['email'],'Network grants updated for '+u['email'])
         else:raise HTTPException(400)
     if code:return view(r,'code.html',code=code,email=u['email'])
     return redirect('/admin')
@@ -160,17 +180,57 @@ async def add_network(r:Request):
         with db() as c:c.execute('INSERT INTO networks(name,agency) VALUES(?,?)',(name,agency));audit(c,a['email'],'Created network '+name)
     except sqlite3.IntegrityError:raise HTTPException(400,'Network name already exists')
     return redirect('/admin')
-@app.post('/admin/channel')
-async def add_channel(r:Request):
-    a=admin(r);f=await form(r);name=f.get('name','').strip();radio=f.get('radio','');gateway=f.get('gateway','')
-    if not name or len(name)>80 or radio not in ('APX 8000','APX 6000','APX N70') or gateway not in ('RSP-Z2','ACU-M'):raise HTTPException(400)
-    with db() as c:c.execute('INSERT INTO channels(network,name,radio,gateway) VALUES(?,?,?,?)',(int(f['network']),name,radio,gateway));audit(c,a['email'],'Created simulated channel '+name)
-    return redirect('/admin')
+@app.post('/admin/gateway')
+async def add_gateway(r:Request):
+    a=admin(r);f=await form(r);name=f.get('name','').strip();model=f.get('model');site=f.get('site','').strip()
+    try:ip=str(ipaddress.ip_address(f.get('ip','')))
+    except ValueError:raise HTTPException(400,'Enter a valid IP address')
+    if not name or not site or max(len(name),len(site))>120 or model not in ('RSP-Z2','ACU-M'):raise HTTPException(400,'Invalid gateway configuration')
+    try:
+        with db() as c:
+            gid=c.execute('INSERT INTO gateways(name,model,site,ip) VALUES(?,?,?,?)',(name,model,site,ip)).lastrowid
+            for port in (1,2):c.execute('INSERT INTO resources(gateway,endpoint) VALUES(?,?)',(gid,port))
+            audit(c,a['email'],'Registered unverified gateway '+name)
+    except sqlite3.IntegrityError:raise HTTPException(400,'Gateway name or site/address already registered')
+    return redirect('/admin#gateways')
+@app.post('/admin/network/{nid}/resources')
+async def link_resources(r:Request,nid:int):
+    a=admin(r);f=await form(r)
+    with db() as c:
+        if not c.execute('SELECT 1 FROM networks WHERE id=?',(nid,)).fetchone():raise HTTPException(404)
+        c.execute('DELETE FROM network_resources WHERE network=?',(nid,))
+        for x in c.execute('SELECT id FROM resources').fetchall():
+            if 'resource_'+str(x['id']) in f:c.execute('INSERT INTO network_resources VALUES(?,?)',(nid,x['id']))
+        audit(c,a['email'],'Resource membership updated for network '+str(nid)+' (no RF patch)')
+    return redirect('/admin#networks')
 @app.get('/console')
 def console(r:Request):
     u=user(r)
     if not u:return redirect('/login')
     if u['role']=='admin':return redirect('/admin')
     with db() as c:
-        channels=[dict(x) for x in c.execute('SELECT ch.*,a.access FROM channels ch JOIN assignments a ON a.channel=ch.id WHERE a.uid=? AND ch.network=?',(u['id'],u['network']))];n=c.execute('SELECT * FROM networks WHERE id=?',(u['network'],)).fetchone()
-    return view(r,'console.html',channels=channels,network=n)
+        nets=[dict(x) for x in c.execute("SELECT n.*,a.access,COALESCE(p.mode,a.access) AS mode,(SELECT COUNT(*) FROM network_resources nr WHERE nr.network=n.id) AS resource_count FROM networks n JOIN network_access a ON a.network=n.id LEFT JOIN network_preferences p ON p.uid=a.uid AND p.network=n.id WHERE a.uid=? ORDER BY n.name",(u['id'],))]
+        for n in nets:
+            if n['access']=='rx' and n['mode']=='tx':n['mode']='rx'
+    return view(r,'console.html',nets=nets)
+@app.post('/console/preferences')
+async def preferences(r:Request):
+    u=user(r)
+    if not u or u['role']=='admin':raise HTTPException(403)
+    f=await form(r)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        u2=c.execute("SELECT * FROM users WHERE id=? AND status='approved' AND device_hash=?",(u['id'],u['device_hash'])).fetchone()
+        if not u2:raise HTTPException(403)
+        grants={x['network']:x['access'] for x in c.execute('SELECT * FROM network_access WHERE uid=?',(u['id'],))}
+        if u2['can_monitor']:
+            for nid,access in grants.items():
+                mode=f.get('mode_'+str(nid),access)
+                if mode not in ('none','rx','tx') or (mode=='tx' and access!='tx'):raise HTTPException(403,'Preference exceeds administrator grant')
+                c.execute('INSERT OR REPLACE INTO network_preferences VALUES(?,?,?)',(u['id'],nid,mode))
+        if u2['can_priority']:
+            try:priority=int(f.get('priority','0'))
+            except ValueError:raise HTTPException(400)
+            if priority and priority not in grants:raise HTTPException(403)
+            c.execute('UPDATE users SET priority_network=? WHERE id=?',(priority or None,u['id']))
+    return redirect('/console')
